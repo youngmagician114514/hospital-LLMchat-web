@@ -59,3 +59,24 @@ curl -N http://127.0.0.1:18080/v1/chat/completions \
 单卡 3090 的 BF16 权重约 16.4 GB，实际部署还需留出 KV cache 与运行时显存；本轮 H100 上的推理结果不能替代 3090 性能实测。vLLM 请求应设置 `chat_template_kwargs: {"enable_thinking": false}`，并使用本目录 `common.py` 中的 system prompt。
 
 原网站继续使用现有 API。本轮不将诊断专用 SFT 模型自动替换到病例识别、问诊助手或独立问诊中。
+
+## API 对照评测
+
+`evaluate_api.py` 在同一测试集上比较原提示、七条训练示例、七示例加本地证型及 16 首方剂参考三种条件。测试答案不进入请求；关闭思考，temperature 0，最大输出 768 tokens，共享并发上限 3。每次输出、用量、耗时和错误都保存，支持从已有输出继续。
+
+推荐 Python 3.11 或更高版本。可以通过 `CPA_BASE_URL` 与 `CPA_API_KEY` 环境变量提供接口，密钥不进入参数、协议和日志。未提供环境变量时，可读取本机 Codex provider 配置中的对应凭据；不修改该配置。
+
+```bash
+python scripts/evaluate_api.py --data data --out results/cpa-ecnu-max
+```
+
+`make_api_report.py` 根据保存的原始输出生成 CPA 与本地 SFT 的比较报告。底层模型版本以接口能验证的返回信息为准，用户给出的版本名称另行记录。
+
+开启低强度思考的补充测试使用独立输出目录，避免覆盖关闭思考的协议和结果：
+
+```bash
+python scripts/evaluate_api.py --data data --out results/cpa-ecnu-max/thinking \
+  --profiles clinic --thinking low
+```
+
+该组保留相同的七示例和本地参考提示，开启低强度思考，总输出上限 4096 tokens，使用上游默认采样参数。只保存思考文本的长度和 token 用量，不保存思考正文。
