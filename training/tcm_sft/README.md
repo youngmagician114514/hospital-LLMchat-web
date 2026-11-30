@@ -102,3 +102,15 @@ python3 scripts/sweep.py \
 `train.py` 新增可配置的 `--dropout` 和 `--lora-alpha`；默认仍为 0.05 和 rank 的两倍，保持 v1 设置。`snapshot_sweep.py` 归档日志、协议和逐例结果，不包含模型张量；最终适配器另外备份。本机使用 `make_sweep_report.py --root <过程目录> --data <冻结数据目录>` 生成对比报告及图表。
 
 `serve.py --model-id qwen3-8b-tcm-v2` 可为新权重指定接口模型名，默认仍为 v1。`verify_delivery.py` 支持指定模型、实验目录和端口，临时验收服务只使用 GPU 0，完成后退出。
+
+### v2 方名评分修订
+
+检查初筛验证结果后发现，原严格评分区分同名“方/汤”。本轮在测试前将该项改为 `common.formula_reference_name` 的同名后缀归一结果，综合分权重和其他条件不变。验证集可识别方名分母由严格口径的 81 条变为归一口径的 91 条。此修订发生于查看验证结果之后，与原方案一起报告。
+
+`review_alias_scores.py --root <过程目录> --data <数据目录> --out <预览JSON>` 可只读重算所有已生成轮次，不启动 GPU，也不替换原选择记录。
+
+恢复实验时，先确认旧训练子进程已结束，再停止原控制器；将原 `protocol.json`、`selections/`、`screen.json` 等选择记录分别保存到 `strict-*`，保留训练和验证输出。`revision.json` 记录原协议 SHA256、修订原因和时间，并明确 `after_screen_validation_seen: true`、`before_any_v2_test: true`。然后以 `sweep_alias.py` 替换启动命令中的 `sweep.py`，复用既有权重和生成结果，重新选择全部轮次，再确定复跑对象。
+
+修订控制器检查冻结数据身份，保留原 `metrics.json`，另写 `metrics_alias.json`；其源码及共享评分源码哈希记入当前协议。未归档的严格选择记录会阻止启动。当前是否已在服务器执行，以实验目录的 `revision.json` 和 `status.json` 为准。
+
+`revise_sweep.py` 可检查已暂停的原控制器、已结束的子进程、冻结源码以及测试未开始状态；默认只展示计划，`--apply` 才归档原选择记录并启动修订控制器。`audit_sweep.py --root <完整过程目录> --data <冻结数据目录>` 在交付后校验数据、全部轮次评分、复跑选择、最终选择与测试顺序、普通及 SSE 验收结果；它只在 CPU 上读取记录。

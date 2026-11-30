@@ -3,47 +3,51 @@ import argparse
 import collections
 import json
 from pathlib import Path
-import statistics
 
 import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.font_manager import FontProperties
 
-from common import read_jsonl, formula_reference_name, write_json
+from common import read_jsonl, write_json, formula_reference_name
+from alias_scoring import alias_counts as alias, ALIAS_KEY
 
 
 def load(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def alias(rows, formulas):
-    count=correct=0
-    for row in rows:
-        gold=formula_reference_name(row["gold"]["prescription_raw"],formulas)
-        pred=formula_reference_name(row["prediction"]["prescription_raw"],formulas)
-        count+=gold is not None
-        correct+=gold is not None and gold==pred
-    return {"n":count,"correct":correct,"accuracy":correct/count if count else None}
-
-
-def paired(new, old):
+def paired(new, old, formulas):
     by_id={r["id"]:r for r in old}
     assert len(new)==len(old)==107 and set(r["id"] for r in new)==set(by_id)
     groups=collections.defaultdict(list)
-    keys=["western_exact","syndrome_combination_exact","prescription_character_lcs_f1"]
+    keys=["western_exact","syndrome_combination_exact","prescription_character_lcs_f1",
+          "formula_alias_accuracy","explicit_herb_micro_f1","dose_pair_micro_f1"]
+
+    def vector(row):
+        s=row["scores"]
+        gold=formula_reference_name(row["gold"]["prescription_raw"],formulas)
+        pred=formula_reference_name(row["prediction"]["prescription_raw"],formulas)
+        return [s[k] for k in keys[:3]]+[int(gold is not None and gold==pred),int(gold is not None)]+[
+            s[prefix+"_"+k] for prefix in ["explicit_herb","dose_pair"] for k in ["tp","fp","fn"]]+[1]
+
     for r in new:
         before=by_id[r["id"]]
         assert r["gold"]==before["gold"] and r["split_group"]==before["split_group"]
-        groups[r["split_group"]].append({k:r["scores"][k]-before["scores"][k] for k in keys})
-    values=list(groups.values());rng=np.random.default_rng(42);sims={k:[] for k in keys}
-    for _ in range(2000):
-        sample=[r for i in rng.integers(0,len(values),len(values)) for r in values[i]]
-        for k in keys:
-            sims[k].append(statistics.mean(r[k] for r in sample))
-    return {k:{"difference":statistics.mean(r[k] for g in values for r in g),
-               "patient_group_bootstrap_95ci":np.quantile(sims[k],[.025,.975]).tolist()} for k in keys}
+        groups[r["split_group"]].append([vector(r),vector(before)])
+    values=np.array([np.sum(v,axis=0) for v in groups.values()],dtype=float)
+    rng=np.random.default_rng(42)
+    samples=values[rng.integers(0,len(values),(2000,len(values)))].sum(axis=1)
+
+    def estimates(total):
+        ratio=lambda a,b:np.divide(a,b,out=np.zeros_like(a),where=b!=0)
+        columns=[ratio(total[...,i],total[...,11]) for i in range(3)]
+        columns.append(ratio(total[...,3],total[...,4]))
+        for i in [5,8]:
+            columns.append(ratio(2*total[...,i],2*total[...,i]+total[...,i+1]+total[...,i+2]))
+        return np.stack(columns,axis=-1)
+
+    scores=estimates(values.sum(axis=0));boots=estimates(samples)
+    return {k:{"difference":float(scores[0,i]-scores[1,i]),
+               "patient_group_bootstrap_95ci":np.quantile(boots[:,0,i]-boots[:,1,i],[.025,.975]).tolist()}
+            for i,k in enumerate(keys)}
 
 
 def main():
@@ -53,13 +57,20 @@ def main():
     args=ap.parse_args()
     root=Path(args.root)
     protocol=load(root/"protocol.json")
+    revised = ALIAS_KEY in protocol["selection_weights"]
     formulas=load(Path(args.data)/"formulas.json")
+    dev_formula_n = alias([{"gold": r["gold"], "prediction": r["gold"]}
+                           for r in read_jsonl(Path(args.data)/"dev.jsonl")], formulas)["n"]
     screen=load(root/"screen.json")
     repeat=load(root/"repeat.json") if (root/"repeat.json").exists() else []
     final=load(root/"final_selection.json") if (root/"final_selection.json").exists() else None
     selected_rows=[]
     for run in screen:
         row={"config":run["config"],"seed":run["seed"],"selected":run["selected"]}
+        summary=load(root/"runs"/run["run_id"]/"summary.json")
+        row["resources"]={"train_seconds":summary["training"]["train_runtime"],
+                          "peak_allocated_gib":summary["peak_gpu_gib"],
+                          "trainable_parameters":summary["trainable_parameters"]}
         if run["selected"]:
             path=root/"validation"/run["run_id"]/("epoch"+str(run["selected"]["epoch"]))
             row["formula_alias"]=alias(read_jsonl(path/"predictions.jsonl"),formulas)
@@ -70,7 +81,7 @@ def main():
         if (p/"metrics.json").exists():
             rows=read_jsonl(p/"predictions.jsonl")
             tests[version]={"report":load(p/"metrics.json"),"formula_alias":alias(rows,formulas)}
-    differences=paired(read_jsonl(root/"test/v2/predictions.jsonl"),read_jsonl(root/"test/v1/predictions.jsonl")) if len(tests)==2 else None
+    differences=paired(read_jsonl(root/"test/v2/predictions.jsonl"),read_jsonl(root/"test/v1/predictions.jsonl"),formulas) if len(tests)==2 else None
     aggregate={"protocol":protocol,"screen":selected_rows,"repeat":repeat,"selection":final,
                "tests":tests,"paired_v2_minus_v1":differences}
     write_json(root/"comparison.json",aggregate)
@@ -81,14 +92,15 @@ def main():
         "- 基座：官方 Qwen3-8B，五个权重分片重新核验。","- 数据：训练 867、验证 104、历史固定测试 107；文件哈希与首轮本地备份一致。",
         "- 训练：BF16 LoRA、回答部分损失、AdamW、cosine 调度、warmup 0.08、weight decay 0.01，alpha 为 rank 的两倍。",
         "- 参数：rank 8/16/32 × 学习率 5e-5/1e-4/2e-4 共 9 组，另测 dropout 0.10、有效 batch 8 和 32，共 12 组。",
-        "- 每组 seed 42，训练 3 轮，保存并评测每轮；初筛前两组再用 seed 17、2026 复跑，共最多 16 次完整训练、48 个检查点。",
+        "- 每组 seed 42，训练 3 轮，保存并评测每轮；初筛前两组再用 seed 17、2026 复跑，共最多 16 次完整训练、48 个检查点。所有 cosine 日程按 3 轮设置，表中轮次指该日程下的检查点。",
         "- 推理：非思考、贪心、repetition_penalty 1.10、最大新输出 768 tokens、评测 batch 8，所有配置相同。","",
         "## 选优规则","",
         "先排除验证集有输出上限命中或四项格式不完整的检查点，再按固定综合分选择轮次：","",
-        "```text\n综合分 = 0.10 × 格式完整率\n       + 0.25 × 西医诊断严格一致率\n       + 0.25 × 主兼证组合一致率\n       + 0.20 × 有参考方名病例的严格方名一致率\n       + 0.20 × 显式药味 micro F1\n```","",
-        "这一评分沿用首轮权重，方名部分使用原严格指标；同名方/汤别名归一结果另列。轮次同分取较早轮次，配置同分优先较低 rank，再按预先声明顺序。初筛前两组完成三随机种子后，以各自最佳合格检查点的平均验证综合分选择配置。交付固定 seed 42，避免再挑有利随机种子。任何测试结果产生前先写定最终选择。","",
+        "```text\n综合分 = 0.10 × 格式完整率\n       + 0.25 × 西医诊断严格一致率\n       + 0.25 × 主兼证组合一致率\n       + 0.20 × "+("同名方/汤归一的方名一致率" if revised else "有参考方名病例的严格方名一致率")+"\n       + 0.20 × 显式药味 micro F1\n```","",
+        ("本轮在已查看初筛验证结果后、测试前修订方名口径，将参考表中同名方/汤归一；权重、训练配置、解码和质量门槛不变。所有已生成轮次重新评分、选优，原严格协议及选择记录单独保留。此修订不是事前预注册。" if revised else "当前采用原严格评分，同名方/汤归一结果仅另列；评分修订尚未在本目录执行。"),"",
+        "轮次同分取较早轮次，配置同分优先较低 rank，再按预先声明顺序。初筛前两组完成三随机种子后，以各自最佳合格检查点的平均验证综合分选择配置。交付固定 seed 42。任何测试结果产生前先写定最终选择。","",
         "## 12 组参数初筛","",
-        "下表每行是对应配置在 seed 42 下、按上述规则选中的验证集检查点。方名列采用同名方/汤归一口径，验证集分母为 81 条。","",
+        f"下表每行是对应配置在 seed 42 下、按上述规则选中的验证集检查点。方名列采用同名方/汤归一口径，验证集分母为 {dev_formula_n} 条。","",
         "| 配置 | rank | 学习率 | dropout | 有效 batch | 轮次 | 验证综合分 | 西医 | 主兼证 | 方名 | 药味 F1 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for row in selected_rows:
@@ -129,9 +141,11 @@ def main():
         lines += [f"| 方名一致率（96 条，同名方/汤归一） | {p(a)} | {p(b)} | {(b-a)*100:+.1f} 个百分点 |","",
                   "药味 F1 与方名一致率分别衡量明确药材和选方名称；方名相同不代表加减、药味和剂量相同。药味与剂量评分不自动展开经验方。","",
                   "### 按患者分组的配对差异","",
-                  "对同一病例计算 v2−v1，再按测试分组 bootstrap 2000 次，种子 42。下表为百分点差异的 95% 区间，逐项列示，没有进行多指标显著性筛选。","",
+                  "将同一患者分组中的 v1/v2 结果成对重采样，bootstrap 2000 次，种子 42。每次重新计算一致率和 micro F1，再求 v2−v1。下表为百分点差异的 95% 区间，逐项列示。","",
                   "| 指标 | 差值 | 95% 区间 |","|---|---:|---:|"]
-        for key,label in [("western_exact","西医诊断"),("syndrome_combination_exact","主兼证组合"),("prescription_character_lcs_f1","处方字符 LCS F1")]:
+        for key,label in [("western_exact","西医诊断"),("syndrome_combination_exact","主兼证组合"),
+                          ("formula_alias_accuracy","方名归一一致率"),("explicit_herb_micro_f1","显式药味 micro F1"),
+                          ("dose_pair_micro_f1","药名剂量单位 micro F1"),("prescription_character_lcs_f1","处方字符 LCS F1")]:
             d=differences[key];lo,hi=d["patient_group_bootstrap_95ci"]
             lines.append(f"| {label} | {d['difference']*100:+.1f} | [{lo*100:+.1f}, {hi*100:+.1f}] |")
         lines += ["","### 分证型结果","",
@@ -142,7 +156,15 @@ def main():
             lines.append(f"| {name} | {old['n']} | {old['correct']} | {new['correct']} | {p(new['accuracy'])} |")
     lines += ["","## 资源与过程文件","",
               "本轮只使用 GPU 0，其他 GPU 和其他用户进程未操作。原 v1 权重保留，v2 单独导出。","",
-              "- `protocol.json`：结果产生前固定的参数、选择规则和数据/源码哈希。",
+              "下表统计初筛 seed 42。耗时只含正式训练；峰值显存为 PyTorch 已分配量。生成评测、进程启动、权重导出时间另计。","",
+              "| 配置 | 可训练参数（百万） | 训练秒数 | 峰值显存 GiB |",
+              "|---|---:|---:|---:|"]
+    for row in selected_rows:
+        r=row["resources"]
+        lines.append(f"| {row['config']['id']} | {r['trainable_parameters']/1e6:.2f} | {r['train_seconds']:.1f} | {r['peak_allocated_gib']:.2f} |")
+    lines += ["",
+              "- `protocol.json`：当前参数、选择规则和数据/源码哈希；评分修订时间与原因见 `revision.json`。",
+              "- `strict-protocol.json`、`strict-selections/`：修订前的严格评分协议与选择记录（执行修订后生成）。",
               "- `runs/`、`logs/`：每组配置、训练日志、每轮检查点。",
               "- `validation/`、`selections/`：验证集逐例输出与检查点选择。",
               "- `screen.json`、`repeat.json`、`final_selection.json`：初筛、复跑和最终选择。",
@@ -151,24 +173,31 @@ def main():
               "本轮保持数据内容不变，用于观察训练参数的影响。查体信息缺失、处方表达不统一和少数证型不足，仍需要下一版真实数据补齐。","",
               "![参数与验证表现](parameter_comparison.png)",""]
     (root/"多参数实验报告.md").write_text("\n".join(lines),encoding="utf-8")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.font_manager import FontProperties
     font=Path("C:/Windows/Fonts/msyh.ttc")
     if font.exists():
         plt.rcParams["font.family"]=FontProperties(fname=str(font)).get_name()
     fig,axes=plt.subplots(1,2,figsize=(12,5))
     grid=np.full((3,3),np.nan)
+    grid_text={(i,j):"未完成" for i in range(3) for j in range(3)}
     for row in selected_rows[:9]:
         c,s=row["config"],row["selected"]
+        cell=([8,16,32].index(c["rank"]),[5e-5,1e-4,2e-4].index(c["lr"]))
+        grid_text[cell]="不合格"
         if s:
-            grid[[8,16,32].index(c["rank"]),[5e-5,1e-4,2e-4].index(c["lr"])]=s["score"]
+            grid[cell]=s["score"]
     axes[0].imshow(grid,cmap="YlGnBu",vmin=.35,vmax=.65,aspect="auto")
     for i in range(3):
         for j in range(3):
-            axes[0].text(j,i,f"{grid[i,j]:.3f}" if np.isfinite(grid[i,j]) else "不合格",ha="center",va="center")
+            axes[0].text(j,i,f"{grid[i,j]:.3f}" if np.isfinite(grid[i,j]) else grid_text[i,j],ha="center",va="center")
     axes[0].set(xticks=range(3),xticklabels=["5e-5","1e-4","2e-4"],yticks=range(3),yticklabels=[8,16,32],
                 xlabel="学习率",ylabel="LoRA rank",title="seed 42 最佳合格验证综合分")
     ranked=sorted([r for r in selected_rows if r["selected"]],key=lambda r:r["selected"]["score"])
     axes[1].barh([r["config"]["id"] for r in ranked],[r["selected"]["score"] for r in ranked],color="#178476")
-    axes[1].set(xlabel="验证综合分",title="12 组参数比较")
+    axes[1].set(xlabel="验证综合分",title=f"参数初筛（已完成 {len(screen)}/12 组）")
     axes[1].spines[["top","right"]].set_visible(False)
     fig.tight_layout()
     fig.savefig(root/"parameter_comparison.png",dpi=180)
