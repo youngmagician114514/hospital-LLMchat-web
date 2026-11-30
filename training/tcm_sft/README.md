@@ -80,3 +80,25 @@ python scripts/evaluate_api.py --data data --out results/cpa-ecnu-max/thinking \
 ```
 
 该组保留相同的七示例和本地参考提示，开启低强度思考，总输出上限 4096 tokens，使用上游默认采样参数。只保存思考文本的长度和 token 用量，不保存思考正文。
+
+## 多参数 SFT 实验（v2）
+
+`sweep.py` 以 12 组预先声明的配置比较学习率、LoRA rank、dropout 和有效 batch，每组训练 3 轮并保存全部轮次。初筛 seed 42，前两组再以 seed 17、2026 复跑。所有训练、生成评测和导出串行使用物理 GPU 0，子进程固定 `CUDA_VISIBLE_DEVICES=0`；控制器不会启动其他 GPU 上的任务。
+
+验证集先要求零输出上限命中及四项格式全部完整，再按本页的固定综合分选择轮次。最终比较前两组的三种子平均验证分，交付固定 seed 42。写定最终选择后，才评测胜出模型与冻结的 v1 模型。107 条测试记录沿用首轮，报告为历史固定测试集复测，不作为新的独立外部验证。
+
+实验目录为 `/workspace/lwb/tcm-sft/experiments/sweep-v2-20261130/`。`protocol.json` 保存数据、源码哈希和选择规则；`status.json` 保存当前进度；`selections/`、`validation/` 保留逐轮结果。`controller.lock` 防止同一实验重复运行；恢复时核验协议一致性，训练目录不完整时明确报错，不自动混合结果。
+
+```bash
+python3 scripts/sweep.py \
+  --out /workspace/lwb/tcm-sft/experiments/sweep-v2-20261130 \
+  --data /workspace/lwb/tcm-sft/data \
+  --model /yuanc/Models/Qwen3-8B \
+  --python /workspace/lwb/tcm-sft/env/bin/python \
+  --expected-data-hashes expected_data_hashes.json \
+  --reference-adapter /workspace/lwb/tcm-sft/delivery/qwen3-8b-tcm-v1-adapter
+```
+
+`train.py` 新增可配置的 `--dropout` 和 `--lora-alpha`；默认仍为 0.05 和 rank 的两倍，保持 v1 设置。`snapshot_sweep.py` 归档日志、协议和逐例结果，不包含模型张量；最终适配器另外备份。本机使用 `make_sweep_report.py --root <过程目录> --data <冻结数据目录>` 生成对比报告及图表。
+
+`serve.py --model-id qwen3-8b-tcm-v2` 可为新权重指定接口模型名，默认仍为 v1。`verify_delivery.py` 支持指定模型、实验目录和端口，临时验收服务只使用 GPU 0，完成后退出。

@@ -46,11 +46,15 @@ def main():
     ap.add_argument("--max-steps", type=int, default=-1)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--rank", type=int, default=16)
+    ap.add_argument("--dropout", type=float, default=0.05)
+    ap.add_argument("--lora-alpha", type=int)
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--accum", type=int, default=4)
     ap.add_argument("--max-length", type=int, default=2048)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
+    if not 0 <= args.dropout < 1 or args.rank < 1:
+        raise ValueError("LoRA rank must be positive; dropout must be in [0, 1)")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     set_seed(args.seed)
@@ -81,10 +85,11 @@ def main():
     write_json(out / "token_lengths.json", lengths)
     model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True)
     model.config.use_cache = False
-    config = LoraConfig(task_type="CAUSAL_LM", r=args.rank, lora_alpha=args.rank*2, lora_dropout=0.05,
+    config = LoraConfig(task_type="CAUSAL_LM", r=args.rank, lora_alpha=args.lora_alpha or args.rank*2, lora_dropout=args.dropout,
                         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"], bias="none")
     model = get_peft_model(model, config)
     model.print_trainable_parameters()
+    trainable_parameters, total_parameters = model.get_nb_trainable_parameters()
     training = TrainingArguments(output_dir=str(out), num_train_epochs=args.epochs, max_steps=args.max_steps,
         learning_rate=args.lr, per_device_train_batch_size=args.batch, per_device_eval_batch_size=args.batch,
         gradient_accumulation_steps=args.accum, gradient_checkpointing=True,
@@ -109,6 +114,7 @@ def main():
         "selected_validation": final, "best_checkpoint": trainer.state.best_model_checkpoint,
         "best_metric": trainer.state.best_metric, "elapsed_seconds": time.time()-started,
         "peak_gpu_gib": torch.cuda.max_memory_allocated()/1024**3,
+        "trainable_parameters": trainable_parameters, "total_parameters": total_parameters,
         "environment": {"python": platform.python_version(), "torch": torch.__version__, "transformers": transformers.__version__,
                         "peft": peft.__version__, "accelerate": accelerate.__version__, "gpu": torch.cuda.get_device_name(0)}})
     print("TRAINING_COMPLETED", flush=True)

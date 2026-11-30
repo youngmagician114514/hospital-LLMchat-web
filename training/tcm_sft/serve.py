@@ -18,6 +18,7 @@ from common import SYSTEM_PROMPT, formula_reference_name
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--model-id", default="qwen3-8b-tcm-v1")
     ap.add_argument("--reference")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18080)
@@ -31,7 +32,7 @@ def main():
     formulas = json.loads(Path(args.reference).read_text(encoding="utf-8")) if args.reference else {}
     app = FastAPI(title="TCM SFT inference")
     lock = asyncio.Lock()
-    model_id = "qwen3-8b-tcm-v1"
+    model_id = args.model_id
 
     @app.get("/health")
     async def health():
